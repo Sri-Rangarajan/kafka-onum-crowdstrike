@@ -1,0 +1,151 @@
+name: kafka-onum-crowdstrike
+
+# 3-node Apache Kafka cluster (KRaft mode - no ZooKeeper).
+# Each node runs combined roles: broker + controller.
+#
+# Listeners per broker:
+#   CONTROLLER  :9093  -> KRaft quorum (internal only)
+#   INTERNAL    :9092  -> broker<->broker + clients on the docker network (advertised as kafkaN:9092)
+#   EXTERNAL    :190NN  -> clients on the host / external systems (advertised as ${ADVERTISED_HOST}:190NN)
+#
+# The EXTERNAL listener is what Onum connects to. See README.md and .env.example.
+
+x-kafka-common: &kafka-common
+  image: confluentinc/cp-kafka:7.8.0
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD", "bash", "-c", "kafka-broker-api-versions --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+    interval: 15s
+    timeout: 10s
+    retries: 10
+    start_period: 30s
+
+x-kafka-env: &kafka-env
+  CLUSTER_ID: ${CLUSTER_ID:-MkU3OEVBNTcwNTJENDM2Qk}
+  KAFKA_PROCESS_ROLES: broker,controller
+  KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka1:9093,2@kafka2:9093,3@kafka3:9093
+  KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+  KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+  # EXTERNAL (Onum-facing) requires SASL/PLAIN auth. INTERNAL + CONTROLLER stay
+  # PLAINTEXT because they never leave the Docker network.
+  KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:SASL_PLAINTEXT
+  KAFKA_SASL_ENABLED_MECHANISMS: PLAIN
+  # Defines the valid EXTERNAL login: user_<name>="<password>". Onum authenticates
+  # with these. Values come from .env (KAFKA_ONUM_USER / KAFKA_ONUM_PASSWORD).
+  KAFKA_LISTENER_NAME_EXTERNAL_PLAIN_SASL_JAAS_CONFIG: 'org.apache.kafka.common.security.plain.PlainLoginModule required user_${KAFKA_ONUM_USER}="${KAFKA_ONUM_PASSWORD}";'
+  # Production-grade replication for internal topics (needs 3 brokers).
+  KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 3
+  KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 2
+  KAFKA_DEFAULT_REPLICATION_FACTOR: 3
+  KAFKA_MIN_INSYNC_REPLICAS: 2
+  KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+  KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+  KAFKA_NUM_PARTITIONS: 3
+
+services:
+  kafka1:
+    <<: *kafka-common
+    container_name: kafka1
+    hostname: kafka1
+    ports:
+      - "19092:19092"
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 1
+      KAFKA_LISTENERS: CONTROLLER://:9093,INTERNAL://:9092,EXTERNAL://:19092
+      # EXTERNAL advertised host:port per broker; override via KAFKA1_EXTERNAL_ADV
+      # in .env for outside-Docker clients. Falls back to localhost for local use.
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka1:9092,EXTERNAL://${KAFKA1_EXTERNAL_ADV:-localhost:19092}
+    volumes:
+      - kafka1-data:/var/lib/kafka/data
+
+  kafka2:
+    <<: *kafka-common
+    container_name: kafka2
+    hostname: kafka2
+    ports:
+      - "29092:29092"
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 2
+      KAFKA_LISTENERS: CONTROLLER://:9093,INTERNAL://:9092,EXTERNAL://:29092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka2:9092,EXTERNAL://${KAFKA2_EXTERNAL_ADV:-localhost:29092}
+    volumes:
+      - kafka2-data:/var/lib/kafka/data
+
+  kafka3:
+    <<: *kafka-common
+    container_name: kafka3
+    hostname: kafka3
+    ports:
+      - "39092:39092"
+    environment:
+      <<: *kafka-env
+      KAFKA_NODE_ID: 3
+      KAFKA_LISTENERS: CONTROLLER://:9093,INTERNAL://:9092,EXTERNAL://:39092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka3:9092,EXTERNAL://${KAFKA3_EXTERNAL_ADV:-localhost:39092}
+    volumes:
+      - kafka3-data:/var/lib/kafka/data
+
+  # Optional web UI for inspecting brokers/topics/messages.
+  # Enable with:  docker compose --profile ui up -d
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-ui
+    profiles: ["ui"]
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: kafka-onum-crowdstrike
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka1:9092,kafka2:9092,kafka3:9092
+      DYNAMIC_CONFIG_ENABLED: "true"
+    depends_on:
+      kafka1:
+        condition: service_healthy
+      kafka2:
+        condition: service_healthy
+      kafka3:
+        condition: service_healthy
+
+  # HTTP forwarder: consumes crowdstrike-events and POSTs each event
+  # over HTTP(S) to an Onum HTTP Push listener using Basic Auth (username/password).
+  # PUSH model: dials OUTBOUND to the Onum-managed cloud endpoint -- no
+  # Distributor, tunnel, public IP, or executor flag needed. Consumes the INTERNAL
+  # listener (kafka1:9092) so no SASL is required inside the Docker network.
+  # Runs bridge/http_forwarder.py (mounted). Set ONUM_HTTP_* in .env first.
+  # Enable with:  docker compose --profile httpfwd up -d kafka-http-forwarder
+  kafka-http-forwarder:
+    image: python:3.12-slim
+    container_name: kafka-http-forwarder
+    profiles: ["httpfwd"]
+    restart: unless-stopped
+    working_dir: /app
+    volumes:
+      - ./bridge:/app:ro
+    environment:
+      KAFKA_BOOTSTRAP: kafka1:9092,kafka2:9092,kafka3:9092
+      KAFKA_TOPIC: ${TOPIC_NAME:-crowdstrike-events}
+      KAFKA_GROUP: onum-http-forwarder
+      KAFKA_OFFSET_RESET: earliest
+      ONUM_HTTP_URL: ${ONUM_HTTP_URL:-}
+      ONUM_HTTP_USER: ${ONUM_HTTP_USER:-}
+      ONUM_HTTP_PASSWORD: ${ONUM_HTTP_PASSWORD:-}
+      ONUM_HTTP_INSECURE: ${ONUM_HTTP_INSECURE:-}
+    command:
+      - bash
+      - -c
+      - "pip install --no-cache-dir --disable-pip-version-check confluent-kafka >/tmp/pip.log 2>&1 || { echo 'pip install failed:'; cat /tmp/pip.log; exit 1; }; exec python /app/http_forwarder.py"
+    depends_on:
+      kafka1:
+        condition: service_healthy
+      kafka2:
+        condition: service_healthy
+      kafka3:
+        condition: service_healthy
+
+volumes:
+  kafka1-data:
+  kafka2-data:
+  kafka3-data:

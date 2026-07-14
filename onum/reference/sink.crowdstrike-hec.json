@@ -1,0 +1,22 @@
+{
+  "type": "http",
+  "name": "crowdstrike-ngsiem-hec",
+  "config": {
+    "url": "https://ingest.us-1.crowdstrike.com/services/collector/event",
+    "method": "POST",
+    "headers": {
+      "Authorization": "Splunk REPLACE_CROWDSTRIKE_HEC_TOKEN",
+      "Content-Type": "application/json"
+    },
+    "compression": "gzip",
+    "batch": {
+      "max_events": 500,
+      "max_interval_ms": 5000
+    },
+    "body_template": {
+      "event": "${record}",
+      "sourcetype": "crowdstrike:ngsiem",
+      "source": "kafka:crowdstrike-events"
+    }
+  }
+}
